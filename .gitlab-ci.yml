@@ -1,0 +1,104 @@
+# Ce bloc décide quand GitLab crée un pipeline.
+workflow:
+  # GitLab évalue les règles dans l'ordre et applique la première qui correspond.
+  rules:
+    # Démarre un pipeline quand un commit est poussé sur la branche main.
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+
+    # Démarre aussi un pipeline pour une merge request qui cible main.
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"'
+
+# Définit les étapes du pipeline.
+stages:
+  # Ici, le pipeline a une seule étape, appelée test.
+  - test
+
+# Nom du job. C'est le nom que tu verras dans GitLab.
+quality:
+  # Place le job quality dans l'étape test.
+  stage: test
+
+  # Exécute le job dans un conteneur avec PHP 8.4 en ligne de commande,
+  # basé sur Debian Bookworm. Le runner doit prendre en charge les images.
+  image: php:8.4-cli-bookworm
+
+  # Ces variables d'environnement sont disponibles pendant le job.
+  variables:
+    # Indique à Composer que son exécution en tant que root est volontaire.
+    COMPOSER_ALLOW_SUPERUSER: "1"
+
+    # Place le cache Composer dans le dossier du projet pour que GitLab
+    # puisse le sauvegarder. CI_PROJECT_DIR est fourni par GitLab.
+    COMPOSER_CACHE_DIR: "$CI_PROJECT_DIR/.composer-cache"
+
+  # Réutilise les archives téléchargées par Composer entre les pipelines.
+  cache:
+    # Définit la clé qui identifie ce cache.
+    key:
+      # Ajoute le préfixe composer à la clé.
+      prefix: composer
+      # Calcule le reste de la clé à partir du contenu de composer.lock.
+      files:
+        # Si ce fichier change, GitLab utilise une nouvelle clé de cache.
+        - composer.lock
+
+    # Liste les dossiers à sauvegarder, avec des chemins relatifs au projet.
+    paths:
+      # Ce dossier contient les archives téléchargées. Composer les extraira
+      # dans vendor/ pendant composer install.
+      - .composer-cache/files/
+
+  # Prépare le conteneur et installe les dépendances avant les vérifications.
+  before_script:
+    # Actualise la liste des paquets disponibles sur Debian.
+    - apt-get update
+
+    # Installe Git, unzip et les fichiers nécessaires pour compiler intl.
+    # -y répond oui automatiquement. --no-install-recommends limite les paquets.
+    - apt-get install -y --no-install-recommends git unzip libicu-dev
+
+    # Compile et active bcmath et intl. -j utilise les cœurs disponibles
+    # pour compiler en parallèle.
+    - docker-php-ext-install -j"$(nproc)" bcmath intl
+
+    # Télécharge la dernière version stable de Composer.
+    # -f échoue en cas d'erreur HTTP, -s masque la progression,
+    # -S affiche les erreurs, -L suit les redirections et -o choisit le fichier.
+    - curl -fsSL https://getcomposer.org/download/latest-stable/composer.phar -o /usr/local/bin/composer
+
+    # Rend le fichier exécutable pour pouvoir lancer la commande composer.
+    - chmod +x /usr/local/bin/composer
+
+    # Installe les versions de composer.lock, dépendances de développement incluses.
+    # Les options désactivent les questions et la barre de progression,
+    # et privilégient les archives pour l'installation.
+    - composer install --no-interaction --prefer-dist --no-progress
+
+  # Exécute les commandes dans l'ordre. Si l'une échoue, le job s'arrête.
+  script:
+    # Crée le fichier de configuration local à partir du modèle du projet.
+    - cp .env.example .env
+
+    # Génère APP_KEY et l'écrit dans .env pour Laravel.
+    - php artisan key:generate
+
+    # Crée le fichier de base SQLite s'il n'existe pas.
+    - touch database/database.sqlite
+
+    # Vérifie le style avec Laravel Pint. --test affiche les écarts
+    # et fait échouer le job si des fichiers doivent être reformattés.
+    - vendor/bin/pint --test
+
+    # Lance l'analyse statique et affiche les erreurs dans les logs du job.
+    - vendor/bin/phpstan analyse --error-format=table
+
+    # Configure SQLite pour les deux commandes suivantes.
+    # Le chemin absolu indique à Laravel quel fichier ouvrir.
+    - export DB_CONNECTION=sqlite DB_DATABASE="$CI_PROJECT_DIR/database/database.sqlite"
+
+    # Applique les migrations. --force permet de les lancer sans confirmation
+    # si Laravel considère que l'environnement est en production.
+    - php artisan migrate --force
+
+    # Lance la suite de tests Laravel.
+    - php artisan test
